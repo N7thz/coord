@@ -27,6 +27,8 @@ Requer **Node.js 18+** e **git** no PATH.
 /plugin install coord@coord
 ```
 
+Para um agente instalar por você: peça a ele para seguir o [INSTALL.md](INSTALL.md).
+
 Reinicie as sessões abertas. A partir daí, cada sessão nova começa com um aviso `[coord]` que traz o id dela e o comando completo.
 
 ## Uso no dia a dia
