@@ -404,8 +404,8 @@ function analisarComando(comando, cwd) {
   return { adds, commit, escritas, gitDescarta };
 }
 
-// Importado (testes): só expõe as funções, sem rodar comando.
-const cmd = require.main === module ? process.argv[2] : undefined;
+// Importado (testes): só expõe as funções, sem rodar comando. __COORD_CLI: chamado por um atalho (ex.: ~/.claude/coord/coord.js).
+const cmd = require.main === module || global.__COORD_CLI ? process.argv[2] : undefined;
 
 if (cmd === 'status') {
   withState((st) => {
