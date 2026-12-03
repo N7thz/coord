@@ -889,7 +889,18 @@ if (cmd === 'status') {
   const fimTopo = ls.findIndex((l) => !l.startsWith('//'));
   console.log(ls.slice(0, fimTopo).map((l) => l.replace(/^\/\/ ?/, '')).join('\n'));
 } else if (cmd && !['session-start', 'prompt', 'pre-edit', 'pre-bash', 'stop', 'waiting', 'session-end'].includes(cmd)) {
-  console.log(`Comando desconhecido: ${cmd}. Veja o topo de ${SCRIPT}.`);
+  const versao = (() => {
+    try {
+      return JSON.parse(fs.readFileSync(path.join(__dirname, '..', '.claude-plugin', 'plugin.json'), 'utf8')).version;
+    } catch {
+      return '?';
+    }
+  })();
+  console.log(
+    `Comando desconhecido: ${cmd} (coord ${versao}). Veja os comandos com: ${CMD} help\n` +
+      `Se ele aparece na documentação ou nas regras, o coord instalado pode estar desatualizado: ` +
+      `claude plugin marketplace update coord && claude plugin update coord@coord, e reabra as sessões.`
+  );
   process.exitCode = 1;
 } else if (cmd) {
   hook(cmd, readStdin());
