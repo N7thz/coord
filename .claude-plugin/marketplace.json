@@ -1,0 +1,14 @@
+{
+  "name": "coord",
+  "owner": { "name": "N7thz", "url": "https://github.com/N7thz" },
+  "metadata": { "description": "Plugin coord para o Claude Code" },
+  "plugins": [
+    {
+      "name": "coord",
+      "source": "./",
+      "description": "Reservas de arquivos, avisos e progresso entre várias sessões do Claude Code na mesma máquina.",
+      "version": "1.0.0",
+      "category": "productivity"
+    }
+  ]
+}

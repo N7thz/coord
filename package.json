@@ -1,0 +1,9 @@
+{
+  "name": "coord",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Plugin do Claude Code para coordenar várias sessões na mesma máquina",
+  "license": "MIT",
+  "engines": { "node": ">=18" },
+  "scripts": { "test": "node --test test/" }
+}

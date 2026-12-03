@@ -1,0 +1,38 @@
+---
+name: coord
+description: Comandos do coord (plano com progresso, reserva de arquivos entre sessões, painel, abrir sessão paralela). Use ao registrar o plano de uma tarefa de 3+ etapas, ao reservar/liberar/ceder arquivos, quando uma reserva ou edição vier RECUSADA pelo coord, ou antes de abrir uma sessão filha.
+---
+
+# coord
+
+`C` = o comando que o aviso `[coord]` do início da sessão mostra (`node "<plugin>/scripts/coord.js"`). O `<id>` curto da sessão vem no mesmo aviso. Sem o aviso à mão, `C status` lista as sessões ativas.
+
+## Progresso (tarefas com 3+ etapas)
+
+- Antes de começar: `C plano <id> --min <N> --titulo "<tarefa>" "etapa 1" "etapa 2" ...` com estimativa honesta em minutos.
+- Ao concluir cada etapa: `C passo <id>`. Nunca em lote no fim; a previsão depende do ritmo real.
+- Plano mudou: rode `plano` de novo; etapas concluídas com o mesmo nome são mantidas.
+- Em notícias de progresso, inclua a linha que o comando imprime (ex.: `2/5 etapas · termina em ~12 min`).
+
+## Reservas (quem reserva primeiro tem prioridade)
+
+- Depois de ler o código e antes da primeira edição: `C reservar <id> <arquivo-ou-pasta> ...` (prefira pastas quando a tarefa ocupa uma área inteira). Reserve mais se a tarefa crescer.
+- `RECUSADA`: o caminho é de outra sessão. Combine com ela (ListAgents/SendMessage) para ela fazer a mudança, liberar ou ceder; ou reorganize sua parte.
+- O hook recusa Edit/MultiEdit/Write/NotebookEdit e `git commit` com arquivo reservado por outra sessão (segue `cd`, `git -C`, `git add` e `commit -a`). Com reservas alheias no repo, nada de `git add -A`/`git add .`/`commit -a`: commite só o que é seu.
+- O hook **não** vê escrita pelo shell (`sed -i`, `>`, scripts): não use o shell para mexer em arquivo reservado por outra sessão.
+- Liberar/ceder: `C liberar <id> [caminho...]` (sem caminho libera tudo), `C ceder <id> <caminho> <outro-id>`. Libere ao terminar (depois do commit).
+- Reservas somem com a sessão: ao encerrar, após 30 min parada, ou 4 h se ela estiver esperando resposta do usuário. Se expirarem, o coord avisa na próxima mensagem: confira o que mudou e reserve de novo.
+- Arquivo sem reserva é livre; só combine se o `[coord]` mostrar outra sessão editando. Ver: `C reservas`, `C status`.
+
+## Painel
+
+`C painel` sobe (se preciso) e abre http://127.0.0.1:4747: sessões, turno (trabalhando/esperando), reservas, arquivos em edição, progresso e agentes.
+
+## Abrir sessão paralela (sem pedir confirmação)
+
+Quando: parte **independente e demorada** (implementação, refatoração de área, migração, bateria de testes), em **arquivos diferentes**. Não para coisas curtas, pesquisa ou leitura (use subagente). Máximo **2** sessões abertas por você. Sessão filha não abre outras.
+
+1. Escreva a tarefa completa num arquivo temporário: objetivo, caminhos que são dela (não os reserve para você; ela reserva no início), o que NÃO tocar, como validar (ex.: `npm test`) e o ID desta sessão. Ela começa sem o seu contexto.
+2. `node "<plugin>/scripts/nova-sessao.js" --dir "<projeto>" --nome "<nome-curto>" --tarefa-arquivo "<arquivo>" --origem "<id>"` (o caminho está no aviso `[coord]`). Opcionais: `--modelo haiku|sonnet|opus`, `--agente <nome>`, `--esforco low|medium|high`, `--retomar <id da sessão>`. Abre no Termo, Windows Terminal, tmux, Terminal.app ou no terminal do Linux, o que houver.
+3. Diga ao usuário em uma linha qual sessão abriu e para quê; continue sua parte.
+4. Quando a filha avisar que terminou, confira o resultado. O terminal dela fecha logo depois do aviso (`fechar-sessao.js`): o que precisar dela, peça antes ou na mensagem.

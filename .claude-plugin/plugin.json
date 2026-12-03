@@ -1,0 +1,10 @@
+{
+  "name": "coord",
+  "version": "1.0.0",
+  "description": "Coordenação entre várias sessões do Claude Code na mesma máquina: reserva de arquivos e pastas (quem reserva primeiro tem prioridade), recusa de edição e commit em arquivo reservado por outra sessão, avisos de quem está editando o quê, plano com progresso e previsão, painel ao vivo e abertura de sessões paralelas.",
+  "author": { "name": "N7thz", "url": "https://github.com/N7thz" },
+  "homepage": "https://github.com/N7thz/coord",
+  "repository": "https://github.com/N7thz/coord",
+  "license": "MIT",
+  "keywords": ["sessoes", "multi-session", "coordination", "hooks", "locks", "progress"]
+}
