@@ -6,11 +6,11 @@ const path = require('path');
 const { spawn, spawnSync, execFileSync } = require('child_process');
 
 const SCRIPT = path.join(__dirname, '..', 'scripts', 'coord.js');
-const { analisarComando, caminho, palavras } = require(SCRIPT);
+const { analisarComando, caminho, palavras, tituloAba } = require(SCRIPT);
 
 function ambiente(extra = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'coord-test-'));
-  const env = { ...process.env, COORD_DIR: dir, ...extra };
+  const env = { ...process.env, COORD_DIR: dir, TERMO_PTY: '', ...extra };
   const run = (args, stdin) => {
     const r = spawnSync(process.execPath, [SCRIPT, ...args], { env, input: stdin ? JSON.stringify(stdin) : '', encoding: 'utf8' });
     return r.stdout;
@@ -59,7 +59,9 @@ test('pre-edit recusa arquivo reservado por outra sessão e avisa edição alhei
   run(['reservar', 'aaaaaaaa', f]);
   const negado = hook('pre-edit', { session_id: B, tool_input: { file_path: f } });
   assert.strictEqual(negado.hookSpecificOutput.permissionDecision, 'deny');
-  assert.strictEqual(hook('pre-edit', { session_id: A, tool_input: { file_path: f } }), null);
+  const dona = hook('pre-edit', { session_id: A, tool_input: { file_path: f } });
+  assert.strictEqual(dona?.hookSpecificOutput.permissionDecision, undefined);
+  assert.match(dona.hookSpecificOutput.additionalContext, /bbbbbbbb quer editar/);
   const g = path.join(dir, 'livre.txt');
   hook('pre-edit', { session_id: A, tool_input: { file_path: g } });
   const aviso = hook('pre-edit', { session_id: B, tool_input: { file_path: g } });
@@ -185,8 +187,10 @@ test('pre-bash recusa escrita pelo shell, git destrutivo e commit com pathspec',
   assert.strictEqual(tenta('echo x > minha.txt'), null);
   assert.strictEqual(tenta('git checkout -- minha.txt'), null);
   assert.strictEqual(tenta('cat dela.txt'), null);
-  // A dona pode tudo no que é dela.
-  assert.strictEqual(hook('pre-bash', { session_id: A, cwd: repo, tool_input: { command: 'git reset --hard' } }), null);
+  // A dona pode tudo no que é dela; o hook só entrega o pedido que a outra sessão deixou.
+  const dona = hook('pre-bash', { session_id: A, cwd: repo, tool_input: { command: 'git reset --hard' } });
+  assert.strictEqual(dona?.hookSpecificOutput.permissionDecision, undefined);
+  assert.match(dona.hookSpecificOutput.additionalContext, /bbbbbbbb quer/);
 });
 
 test('liberar parte de pasta reservada avisa; tarefa curta não sobrescreve', () => {
@@ -233,4 +237,98 @@ test('painel recusa Host e Origin de fora', async () => {
   } finally {
     srv.kill();
   }
+});
+
+test('fila de pedidos: a dona é avisada uma vez e quem pediu sabe quando libera', () => {
+  const { run, hook, dir } = ambiente();
+  hook('session-start', { session_id: A, cwd: dir });
+  hook('session-start', { session_id: B, cwd: dir });
+  const f = path.join(dir, 'x.txt');
+  run(['reservar', 'aaaaaaaa', f]);
+  assert.strictEqual(hook('pre-edit', { session_id: B, tool_input: { file_path: f } }).hookSpecificOutput.permissionDecision, 'deny');
+  assert.match(run(['pedidos']), /bbbbbbbb quer editar/);
+  const ctx = (id, prompt = 'continuar a tarefa') => hook('prompt', { session_id: id, prompt })?.hookSpecificOutput.additionalContext || '';
+  assert.match(ctx(A), /bbbbbbbb.*quer editar/);
+  assert.doesNotMatch(ctx(A), /quer editar/); // entregue uma vez só
+  run(['liberar', 'aaaaaaaa', f]);
+  assert.match(ctx(B), /aaaaaaaa liberou .*x\.txt/);
+  assert.match(run(['pedidos']), /Nenhum pedido/);
+});
+
+test('ceder para quem pediu avisa que a reserva agora é dela', () => {
+  const { run, hook, dir } = ambiente();
+  hook('session-start', { session_id: A, cwd: dir });
+  hook('session-start', { session_id: B, cwd: dir });
+  const f = path.join(dir, 'y.txt');
+  run(['reservar', 'aaaaaaaa', f]);
+  assert.match(run(['reservar', 'bbbbbbbb', f]), /RECUSADA.*avisada/);
+  run(['ceder', 'aaaaaaaa', f, 'bbbbbbbb']);
+  const c = hook('prompt', { session_id: B, prompt: 'continuar a tarefa' }).hookSpecificOutput.additionalContext;
+  assert.match(c, /cedeu a você a reserva/);
+  assert.strictEqual((c.match(/cedeu a você/g) || []).length, 1);
+});
+
+test('aguardar: esgota o tempo e termina quando a reserva sai', async () => {
+  const { run, hook, dir, env } = ambiente();
+  hook('session-start', { session_id: A, cwd: dir });
+  hook('session-start', { session_id: B, cwd: dir });
+  const f = path.join(dir, 'z.txt');
+  run(['reservar', 'aaaaaaaa', f]);
+  const r = spawnSync(process.execPath, [SCRIPT, 'aguardar', 'bbbbbbbb', f, '--max', '0.01'], { env, encoding: 'utf8' });
+  assert.strictEqual(r.status, 2);
+  assert.match(r.stdout, /Tempo esgotado/);
+  const p = spawn(process.execPath, [SCRIPT, 'aguardar', 'bbbbbbbb', f, '--max', '1', '--reservar'], { env });
+  let out = '';
+  p.stdout.on('data', (d) => (out += d));
+  await new Promise((ok) => setTimeout(ok, 800));
+  run(['liberar', 'aaaaaaaa']);
+  const code = await new Promise((ok) => p.on('close', ok));
+  assert.strictEqual(code, 0);
+  assert.match(out, /Livre/);
+  assert.match(run(['reservas']), /z\.txt — sessão bbbbbbbb/);
+});
+
+test('stop lembra de commitar e liberar reservas paradas, sem repetir', () => {
+  const { run, hook, dir } = ambiente({ COORD_LEMBRETE_MIN: '1' });
+  const repo = path.join(dir, 'repo');
+  fs.mkdirSync(repo);
+  const g = (...a) => execFileSync('git', ['-C', repo, ...a], { stdio: 'ignore' });
+  g('init', '-q');
+  const f = path.join(repo, 'a.txt');
+  fs.writeFileSync(f, '1');
+  hook('session-start', { session_id: A, cwd: repo });
+  run(['reservar', 'aaaaaaaa', f]);
+  assert.strictEqual(hook('stop', { session_id: A, last_assistant_message: 'feito.' }), null); // mudança recente
+  const velho = new Date(Date.now() - 5 * 60000);
+  fs.utimesSync(f, velho, velho);
+  assert.match(hook('stop', { session_id: A, last_assistant_message: 'feito.' }).systemMessage, /Lembrete.*a\.txt/);
+  assert.strictEqual(hook('stop', { session_id: A, last_assistant_message: 'feito.' }), null);
+  assert.match(hook('prompt', { session_id: A, prompt: 'ok' }).hookSpecificOutput.additionalContext, /Lembrete/);
+  run(['plano', 'aaaaaaaa', 'única etapa']);
+  run(['passo', 'aaaaaaaa']);
+  assert.match(hook('stop', { session_id: A, last_assistant_message: 'feito.' }).systemMessage, /plano desta sessão foi concluído/);
+});
+
+test('historico guarda sessões encerradas, arquivos e tempo estimado', () => {
+  const { run, hook, dir } = ambiente();
+  hook('session-start', { session_id: A, cwd: dir });
+  hook('prompt', { session_id: A, prompt: 'migrar o banco para a versão nova' });
+  hook('pre-edit', { session_id: A, tool_input: { file_path: path.join(dir, 'db.sql') } });
+  run(['plano', 'aaaaaaaa', '--min', '10', '--titulo', 'migração', 'etapa']);
+  run(['passo', 'aaaaaaaa']);
+  hook('session-end', { session_id: A });
+  const h = run(['historico']);
+  assert.match(h, /aaaaaaaa .*migração/);
+  assert.match(h, /estimado 10/);
+  assert.match(h, /db\.sql/);
+  assert.match(h, /plano\(s\) concluído\(s\)/);
+});
+
+test('nome da aba do Termo cabe em 40 caracteres e mostra o progresso', () => {
+  const plan = { started: Date.now(), steps: [{ t: 'a', done: Date.now() }, { t: 'b', done: null }], titulo: 'x'.repeat(60) };
+  const t = tituloAba({ plan });
+  assert.ok(t.length <= 40, t);
+  assert.match(t, /1\/2$/);
+  plan.steps[1].done = Date.now();
+  assert.match(tituloAba({ plan: { ...plan, titulo: 'curto' } }), /^curto ✓$/);
 });

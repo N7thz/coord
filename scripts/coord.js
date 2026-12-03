@@ -11,6 +11,12 @@
 //                   node coord.js liberar <id> [caminho...]       (sem caminho: libera todas as da sessão)
 //                   node coord.js ceder <id> <caminho> <outro-id> (passa a reserva para outra sessão)
 //                   node coord.js reservas                        (lista as reservas ativas)
+//                   node coord.js aguardar <id> <caminho...> [--max <min, padrão 1,5>] [--reservar]
+//                                                    (espera a reserva alheia sair; a dona é avisada; 0 = livre, 2 = tempo esgotado)
+//                   node coord.js pedidos            (pedidos em aberto: quem esbarrou na reserva de quem)
+// Pedidos:          reserva recusada, edição ou comando negado viram um pedido; a dona é avisada na próxima
+//                   mensagem ou ferramenta, e quem pediu é avisado quando ela liberar ou ceder.
+// Histórico:        node coord.js historico [dias]   (sessões encerradas, arquivos, tempo real × estimado)
 // Uso manual:       node coord.js status
 //                   node coord.js release <arquivo>      (esquece o registro de um arquivo)
 //                   node coord.js release --all          (esquece todos)
@@ -20,7 +26,9 @@
 //                   node coord.js passo <id> [n]         (conclui a etapa n, ou a próxima pendente)
 //                   node coord.js progresso [id]         (etapas e previsão de término)
 // Ambiente:         COORD_DIR (estado, padrão ~/.claude/coord), COORD_TTL_MIN (30), COORD_TTL_WAIT_MIN (240),
-//                   COORD_EDIT_MIN (15), COORD_REGRAS=0 (não injeta as regras no início da sessão)
+//                   COORD_EDIT_MIN (15), COORD_REGRAS=0 (não injeta as regras no início da sessão),
+//                   COORD_LEMBRETE_MIN (20; COORD_LEMBRETE=0 desliga o lembrete de commitar/liberar no fim do turno),
+//                   COORD_TERMO=0 (não atualiza nome e nota da aba do Termo com o plano)
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
@@ -42,6 +50,13 @@ const TTL_MS = minEnv('COORD_TTL_MIN', 30);
 const TTL_WAIT_MS = minEnv('COORD_TTL_WAIT_MIN', 240);
 // Arquivo editado há mais que isso sai do resumo "editando" mostrado às outras sessões.
 const EDIT_RECENT_MS = minEnv('COORD_EDIT_MIN', 15);
+// Fim do turno com mudanças sem commit em caminhos reservados há mais que isso: lembra de commitar e liberar.
+const LEMBRETE_MS = minEnv('COORD_LEMBRETE_MIN', 20);
+// Pedido de uma sessão por caminho reservado de outra: some depois disso se ninguém resolver.
+const PEDIDO_TTL_MS = 2 * 3600000;
+// Histórico de sessões encerradas (comando historico e calibração das estimativas).
+const HISTORICO_MS = 7 * 24 * 3600000;
+const HISTORICO_MAX = 100;
 
 // Windows e macOS (padrão) não diferenciam maiúsculas em caminhos.
 const CASE_INSENSITIVE = process.platform === 'win32' || process.platform === 'darwin';
@@ -87,6 +102,9 @@ function withState(fn) {
     st.claims ||= {};
     st.history ||= [];
     st.expired ||= {};
+    st.pedidos ||= [];
+    st.avisos ||= {};
+    st.historico ||= [];
     prune(st);
     const out = fn(st);
     if (!meu) return out; // sem o mutex, gravar poderia apagar o que outra sessão acabou de gravar
@@ -117,6 +135,7 @@ function prune(st) {
     // Guarda as reservas que expiraram para avisar a sessão, se ela voltar.
     const perdidas = Object.values(st.claims).filter((c) => c.session === id).map((c) => c.display + (c.dir ? '/' : ''));
     if (perdidas.length) st.expired[id] = { paths: perdidas, at: now };
+    registrarHistorico(st, id, s, 'expirou');
     delete st.sessions[id];
   }
   for (const [id, e] of Object.entries(st.expired)) {
@@ -126,8 +145,16 @@ function prune(st) {
     if (!st.sessions[l.session]) delete st.locks[f];
   }
   for (const [f, c] of Object.entries(st.claims)) {
-    if (!st.sessions[c.session]) delete st.claims[f];
+    if (st.sessions[c.session]) continue;
+    resolverPedidos(st, f, c.session, null); // quem esperava fica sabendo que a reserva saiu
+    delete st.claims[f];
   }
+  // Pedido sem as duas sessões vivas, ou velho demais, não tem mais quem atender.
+  st.pedidos = st.pedidos.filter((p) => st.sessions[p.de] && st.sessions[p.para] && now - p.at < PEDIDO_TTL_MS);
+  for (const id of Object.keys(st.avisos)) {
+    if (!st.sessions[id] || !st.avisos[id].length) delete st.avisos[id];
+  }
+  st.historico = st.historico.filter((h) => now - h.ended < HISTORICO_MS).slice(-HISTORICO_MAX);
   st.history = st.history.filter((h) => now - h.ended < 24 * 3600000).slice(-10);
 }
 
@@ -192,11 +219,188 @@ function claimLine(st, c) {
   return `${c.display}${c.dir ? '/' : ''} — sessão ${short(c.session)}${t ? ` ("${t}")` : ''}, desde ${ago(c.since)}`;
 }
 
+// Fila de pedidos: a sessão `de` esbarrou numa reserva de outra (reservar recusado, edição ou comando
+// negado, aguardar). A dona é avisada na próxima mensagem ou ferramenta; quem pediu é avisado quando
+// a dona liberar ou ceder.
+const MOTIVOS = { reservar: 'reservar', editar: 'editar', commit: 'commitar', escrita: 'escrever pelo shell em', descarte: 'descartar mudanças em', aguardar: 'usar (está aguardando)' };
+function pedir(st, de, conflito, motivo, alvo) {
+  if (!conflito || conflito.session === de || !st.sessions[de]) return;
+  const p = st.pedidos.find((x) => x.de === de && x.key === conflito.key);
+  if (p) {
+    p.at = Date.now();
+    p.motivo = motivo;
+    p.alvo = alvo;
+    return;
+  }
+  st.pedidos.push({ de, para: conflito.session, key: conflito.key, display: conflito.display + (conflito.dir ? '/' : ''), alvo, motivo, at: Date.now(), entregue: false });
+}
+
+function avisar(st, id, texto) {
+  if (st.sessions[id]) (st.avisos[id] ||= []).push(texto);
+}
+
+// A reserva `key` mudou de mãos (liberada, cedida): fecha os pedidos por ela e avisa quem pediu.
+function resolverPedidos(st, key, quem, paraSessao) {
+  st.pedidos = st.pedidos.filter((p) => {
+    if (p.key !== key) return true;
+    const texto =
+      paraSessao === p.de
+        ? `[coord] A sessão ${short(quem)} cedeu a você a reserva de ${p.display}, que você tinha pedido. Ela agora é sua.`
+        : paraSessao
+          ? `[coord] A sessão ${short(quem)} passou a reserva de ${p.display} para a sessão ${short(paraSessao)}. Se ainda precisa dela, combine com essa sessão.`
+          : `[coord] A sessão ${short(quem)} liberou ${p.display}, que você tinha pedido. Reserve antes de mexer: ${CMD} reservar ${short(p.de)} <caminho>`;
+    avisar(st, p.de, texto);
+    return false;
+  });
+}
+
+// O que esta sessão precisa saber agora: pedidos novos por reservas dela e avisos guardados. Marca como entregue.
+function entregas(st, me) {
+  const out = [];
+  const novos = st.pedidos.filter((p) => p.para === me && !p.entregue);
+  if (novos.length) {
+    out.push(
+      `[coord] Outras sessões estão esperando caminhos que esta sessão reservou:\n` +
+        novos
+          .map((p) => {
+            const s = st.sessions[p.de] || {};
+            const t = s.plan?.titulo || s.task;
+            return `- sessão ${short(p.de)}${t ? ` ("${t}")` : ''} quer ${MOTIVOS[p.motivo] || p.motivo} ${p.alvo || p.display} (reserva ${p.display}), ${ago(p.at)}`;
+          })
+          .join('\n') +
+        `\nSe já terminou com o caminho, libere (${CMD} liberar ${short(me)} <caminho>) ou ceda (${CMD} ceder ${short(me)} <caminho> <id>). ` +
+        `Se ainda precisa, diga à outra sessão via SendMessage quando deve terminar.`
+    );
+    novos.forEach((p) => (p.entregue = true));
+  }
+  if (st.avisos[me]?.length) {
+    out.push(...st.avisos[me]);
+    delete st.avisos[me];
+  }
+  return out;
+}
+
+// Leitura sem mutex, só para saber se vale abrir o estado (o pre-bash roda em todo comando).
+function temEntrega(me) {
+  try {
+    const st = JSON.parse(fs.readFileSync(STATE, 'utf8'));
+    return (st.pedidos || []).some((p) => p.para === me && !p.entregue) || (st.avisos?.[me] || []).length > 0;
+  } catch {
+    return false;
+  }
+}
+
+function registrarHistorico(st, id, s, motivo) {
+  if (!s) return;
+  const g = s.plan ? progress(s.plan) : null;
+  st.historico.push({
+    id,
+    task: s.task || '',
+    titulo: s.plan?.titulo || null,
+    cwd: s.cwd || '',
+    started: s.started,
+    ended: Date.now(),
+    motivo,
+    editados: s.editados || [],
+    plano: s.plan
+      ? { etapas: g.total, feitas: g.done, estMin: s.plan.estMin, realMin: Math.round(g.elapsed / 600) / 100, concluido: g.done === g.total }
+      : null,
+  });
+  st.historico = st.historico.slice(-HISTORICO_MAX);
+}
+
+// Quanto o tempo real dos planos concluídos costuma ficar acima (ou abaixo) da estimativa.
+function calibracao(st) {
+  const r = st.historico.filter((h) => h.plano?.concluido && h.plano.estMin > 0 && h.plano.realMin != null).map((h) => h.plano.realMin / h.plano.estMin);
+  if (!r.length) return null;
+  const media = r.reduce((a, b) => a + b, 0) / r.length;
+  return { n: r.length, fator: Math.round(media * 100) / 100 };
+}
+
+// Dentro do Termo, mantém o nome e a nota da aba em dia com o plano (COORD_TERMO=0 desliga).
+function termoAba(...args) {
+  if (!process.env.TERMO_PTY || process.env.COORD_TERMO === '0') return;
+  try {
+    const { spawn } = require('child_process');
+    const p = spawn(process.env.COORD_TERMO_CLI || 'termo', args, { detached: true, stdio: 'ignore', windowsHide: true });
+    p.on('error', () => {});
+    p.unref();
+  } catch {}
+}
+
+function tituloAba(s) {
+  const g = progress(s.plan);
+  const nome = (s.plan.titulo || s.task || 'tarefa').replace(/\s+/g, ' ').trim();
+  const fim = g.done === g.total ? ' ✓' : ` ${g.done}/${g.total}`;
+  return (nome.length + fim.length > 40 ? nome.slice(0, 39 - fim.length) + '…' : nome) + fim;
+}
+
+function reservarCaminhos(st, id, caminhos) {
+  const linhas = [];
+  for (const c of caminhos) {
+    const abs = caminho(c).replace(/[\\/]+$/, '');
+    const key = norm(abs);
+    const conflito = claimConflict(st, key, id);
+    if (conflito) {
+      pedir(st, id, conflito, 'reservar', abs);
+      linhas.push(
+        `RECUSADA ${abs}: já reservado — ${claimLine(st, conflito)}. A sessão dona será avisada do pedido. ` +
+          `Combine com ela (SendMessage), ou espere a liberação: ${CMD} aguardar ${short(id)} ${abs} --reservar`
+      );
+      continue;
+    }
+    let dir;
+    try {
+      dir = fs.statSync(abs).isDirectory();
+    } catch {
+      dir = /[\\/]$/.test(c); // caminho que ainda não existe: pasta só se terminar em barra
+    }
+    st.claims[key] ||= { session: id, since: Date.now(), display: abs, dir };
+    linhas.push(`ok ${abs}${dir ? ' (pasta)' : ''}`);
+  }
+  return linhas;
+}
+
 function touch(st, h) {
   const s = (st.sessions[h.session_id] ||= { started: Date.now(), task: '' });
   s.last = Date.now();
   if (h.cwd) s.cwd = h.cwd;
   return s;
+}
+
+// Arquivos que a sessão mudou, para o histórico.
+function anotarEditado(s, file) {
+  const l = (s.editados ||= []);
+  if (!l.includes(file) && l.length < 200) l.push(file);
+}
+
+// Fim do turno: caminhos reservados por esta sessão com mudanças sem commit há mais de LEMBRETE_MS,
+// e se o plano dela já terminou. Usa git; caminho fora de repositório é ignorado.
+function pendenciasReservas(reservas, now = Date.now()) {
+  const { execFileSync } = require('child_process');
+  const git = (dir, ...a) => {
+    try {
+      return execFileSync('git', ['-C', dir, ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 4000 });
+    } catch {
+      return '';
+    }
+  };
+  const velhos = [];
+  for (const c of reservas) {
+    const dir = c.dir ? c.display : path.dirname(c.display);
+    const raiz = git(dir, 'rev-parse', '--show-toplevel').trim();
+    if (!raiz) continue;
+    for (const l of git(raiz, 'status', '--porcelain', '--', c.display).split('\n')) {
+      if (!l.trim()) continue;
+      const f = path.join(raiz, l.slice(3).replace(/^.* -> /, '').replace(/^"|"$/g, ''));
+      let mtime = now;
+      try {
+        mtime = fs.statSync(f).mtimeMs;
+      } catch {}
+      if (now - mtime >= LEMBRETE_MS) velhos.push({ f, min: Math.round((now - mtime) / 60000) });
+    }
+  }
+  return velhos;
 }
 
 function setTurn(s, turn) {
@@ -493,7 +697,20 @@ if (cmd === 'status') {
       step.done = Date.now();
     }
     if (!s.plan) return 'Esta sessão ainda não tem plano.';
-    return s.plan.steps.map((x, i) => `  ${x.done ? '[x]' : '[ ]'} ${i + 1}. ${x.t}`).join('\n') + `\n${fmtProgress(s.plan)}`;
+    let txt = s.plan.steps.map((x, i) => `  ${x.done ? '[x]' : '[ ]'} ${i + 1}. ${x.t}`).join('\n') + `\n${fmtProgress(s.plan)}`;
+    const g = progress(s.plan);
+    termoAba('title', tituloAba(s));
+    if (cmd === 'plano') {
+      termoAba('nota', '--add', `Plano: ${s.plan.titulo || s.task || ''} (${g.total} etapas${s.plan.estMin ? `, ~${s.plan.estMin} min` : ''})`);
+      const cal = calibracao(st);
+      if (cal && cal.n >= 3 && s.plan.estMin && Math.abs(cal.fator - 1) >= 0.2) {
+        txt += `\nHistórico: nos últimos ${cal.n} planos concluídos, o tempo real foi ${cal.fator}× a estimativa. Ajuste o --min se fizer sentido.`;
+      }
+    } else if (cmd === 'passo') {
+      const feita = s.plan.steps.filter((x) => x.done).sort((a, b) => b.done - a.done)[0];
+      termoAba('nota', '--add', g.done === g.total ? `✓ ${feita.t} · concluído em ${Math.max(1, Math.round(g.elapsed / 60000))} min` : `✓ ${feita.t} (${g.done}/${g.total})`);
+    }
+    return txt;
   });
   console.log(out);
 } else if (cmd === 'tarefa') {
@@ -521,28 +738,7 @@ if (cmd === 'status') {
 
     if (cmd === 'reservar') {
       if (!caminhos.length) return 'Uso: reservar <id> <arquivo-ou-pasta> ...';
-      const linhas = [];
-      for (const c of caminhos) {
-        const abs = caminho(c).replace(/[\\/]+$/, '');
-        const key = norm(abs);
-        const conflito = claimConflict(st, key, id);
-        if (conflito) {
-          linhas.push(
-            `RECUSADA ${abs}: já reservado — ${claimLine(st, conflito)}. ` +
-              `Combine com essa sessão (SendMessage) ou peça que ela libere ou ceda.`
-          );
-          continue;
-        }
-        let dir;
-        try {
-          dir = fs.statSync(abs).isDirectory();
-        } catch {
-          dir = /[\\/]$/.test(c); // caminho que ainda não existe: pasta só se terminar em barra
-        }
-        st.claims[key] ||= { session: id, since: Date.now(), display: abs, dir };
-        linhas.push(`ok ${abs}${dir ? ' (pasta)' : ''}`);
-      }
-      return linhas.join('\n');
+      return reservarCaminhos(st, id, caminhos).join('\n');
     }
     if (cmd === 'liberar') {
       const alvo = caminhos.length
@@ -553,6 +749,7 @@ if (cmd === 'status') {
       for (const k of alvo) {
         if (st.claims[k]?.session === id) {
           delete st.claims[k];
+          resolverPedidos(st, k, id, null);
           n++;
           continue;
         }
@@ -573,9 +770,106 @@ if (cmd === 'status') {
     const key = norm(caminho(c).replace(/[\\/]+$/, ''));
     if (st.claims[key]?.session !== id) return `Esta sessão não reservou ${c}.`;
     st.claims[key] = { ...st.claims[key], session: outro, since: Date.now() };
+    const pediu = st.pedidos.some((p) => p.key === key && p.de === outro);
+    resolverPedidos(st, key, id, outro);
+    if (!pediu) {
+      avisar(st, outro, `[coord] A sessão ${short(id)} cedeu a você a reserva de ${st.claims[key].display}${st.claims[key].dir ? '/' : ''}.`);
+    }
     return `Reserva de ${c} passada para a sessão ${short(outro)}.`;
   });
   console.log(out);
+} else if (cmd === 'aguardar') {
+  // aguardar <id> <caminho...> [--max <min>] [--reservar]: espera as reservas de outras sessões nesses
+  // caminhos saírem. A dona é avisada do pedido. Sai com 0 quando livre e 2 quando o tempo acaba.
+  const args = process.argv.slice(3);
+  let maxMin = 1.5; // cabe no timeout padrão do Bash (~2 min); para mais, --max e timeout maior ou run_in_background
+  let reservar = false;
+  const caminhos = [];
+  for (let i = 1; i < args.length; i++) {
+    if (args[i] === '--max') maxMin = Number(args[++i]) || maxMin;
+    else if (args[i] === '--reservar') reservar = true;
+    else caminhos.push(args[i]);
+  }
+  if (!args[0] || !caminhos.length) {
+    console.log('Uso: aguardar <id> <caminho...> [--max <min>] [--reservar]');
+    process.exitCode = 1;
+  } else {
+    const fim = Date.now() + maxMin * 60000;
+    let avisado = false;
+    for (;;) {
+      const r = withState((st) => {
+        const id = findSession(st, args[0]);
+        if (!id) return { erro: `Sessão não encontrada (ou ambígua): ${args[0]}` };
+        st.sessions[id].last = Date.now(); // esperar não é ficar inativa
+        const presos = [];
+        for (const c of caminhos) {
+          const abs = caminho(c).replace(/[\\/]+$/, '');
+          const conflito = claimConflict(st, norm(abs), id);
+          if (conflito) {
+            if (!avisado) pedir(st, id, conflito, 'aguardar', abs);
+            presos.push(`${abs}: ${claimLine(st, conflito)}`);
+          }
+        }
+        if (presos.length) return { presos };
+        // Livre: os avisos de liberação já são esta resposta.
+        delete st.avisos[id];
+        return { livre: true, linhas: reservar ? reservarCaminhos(st, id, caminhos) : [] };
+      });
+      if (r.erro) {
+        console.log(r.erro);
+        process.exitCode = 1;
+        break;
+      }
+      if (r.livre) {
+        console.log(['Livre: nenhuma outra sessão reserva esses caminhos.', ...r.linhas].join('\n'));
+        break;
+      }
+      if (!avisado) {
+        console.log(`Aguardando até ${maxMin} min (a sessão dona foi avisada):\n${r.presos.map((p) => `- ${p}`).join('\n')}`);
+        avisado = true;
+      }
+      if (Date.now() > fim) {
+        console.log(`Tempo esgotado: ainda reservado.\n${r.presos.map((p) => `- ${p}`).join('\n')}\nO pedido continua registrado; combine com a dona via SendMessage.`);
+        process.exitCode = 2;
+        break;
+      }
+      sleep(2000);
+    }
+  }
+} else if (cmd === 'pedidos') {
+  // Pedidos em aberto: quem quer o quê de quem.
+  console.log(
+    withState((st) => {
+      if (!st.pedidos.length) return 'Nenhum pedido em aberto.';
+      return st.pedidos
+        .map((p) => `- sessão ${short(p.de)} quer ${MOTIVOS[p.motivo] || p.motivo} ${p.alvo || p.display} — reserva de ${short(p.para)} (${p.display}), ${ago(p.at)}${p.entregue ? ', dona avisada' : ''}`)
+        .join('\n');
+    })
+  );
+} else if (cmd === 'historico') {
+  // historico [dias]: sessões encerradas, o que editaram e o tempo real comparado ao estimado.
+  const dias = Number(process.argv[3]) || 7;
+  console.log(
+    withState((st) => {
+      const desde = Date.now() - dias * 24 * 3600000;
+      const hs = st.historico.filter((h) => h.ended >= desde);
+      if (!hs.length) return `Nenhuma sessão encerrada nos últimos ${dias} dia(s).`;
+      const data = (t) => new Date(t).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+      const linhas = hs.map((h) => {
+        const dur = Math.max(1, Math.round((h.ended - (h.started || h.ended)) / 60000));
+        let l = `${data(h.ended)}  ${short(h.id)}  ${dur} min${h.motivo === 'expirou' ? ' (expirou)' : ''}  ${h.titulo || h.task || '(sem tarefa)'}`;
+        if (h.cwd) l += `\n  em ${h.cwd}`;
+        if (h.plano) {
+          l += `\n  plano: ${h.plano.feitas}/${h.plano.etapas} etapas, ${Math.round(h.plano.realMin)} min` + (h.plano.estMin ? ` (estimado ${h.plano.estMin})` : '');
+        }
+        if (h.editados.length) l += `\n  editou ${h.editados.length} arquivo(s): ${h.editados.slice(0, 5).join(', ')}${h.editados.length > 5 ? ', ...' : ''}`;
+        return l;
+      });
+      const cal = calibracao(st);
+      if (cal) linhas.push(`\nEstimativas: nos ${cal.n} plano(s) concluído(s) com --min, o tempo real foi em média ${cal.fator}× o estimado.`);
+      return linhas.join('\n');
+    })
+  );
 } else if (cmd === 'release') {
   const arg = process.argv[3];
   withState((st) => {
@@ -590,6 +884,10 @@ if (cmd === 'status') {
       console.log('Uso: release <arquivo> | release --all');
     }
   });
+} else if (cmd === 'help' || cmd === '--help' || cmd === '-h') {
+  const ls = fs.readFileSync(__filename, 'utf8').split(/\r?\n/).slice(1);
+  const fimTopo = ls.findIndex((l) => !l.startsWith('//'));
+  console.log(ls.slice(0, fimTopo).map((l) => l.replace(/^\/\/ ?/, '')).join('\n'));
 } else if (cmd && !['session-start', 'prompt', 'pre-edit', 'pre-bash', 'stop', 'waiting', 'session-end'].includes(cmd)) {
   console.log(`Comando desconhecido: ${cmd}. Veja o topo de ${SCRIPT}.`);
   process.exitCode = 1;
@@ -632,6 +930,7 @@ function hook(cmd, h) {
       const out = [];
       const aviso = avisoExpiradas(st, me);
       if (aviso) out.push(aviso);
+      out.push(...entregas(st, me));
       // Só reenvia o resumo das outras sessões quando ele mudou desde o último enviado a esta sessão.
       const o = others(st, me, { soComArquivos: true });
       if (o.chave !== s.ctxKey) {
@@ -659,16 +958,21 @@ function hook(cmd, h) {
     // Reservado por outra sessão: recusa, porque quem reservou primeiro tem prioridade.
     // Sem reserva, não bloqueia: só passa o registro para esta sessão e avisa se outra estava editando.
     const r = withState((st) => {
-      touch(st, h);
+      const s = touch(st, h);
       const c = claimCovering(st, key);
-      if (c && c.session !== me) return { reservado: claimLine(st, c) };
+      if (c && c.session !== me) {
+        pedir(st, me, c, 'editar', file);
+        return { reservado: claimLine(st, c), extra: entregas(st, me) };
+      }
+      anotarEditado(s, file);
+      const extra = entregas(st, me);
       const l = st.locks[key];
       const prev = l && l.session !== me ? l : null;
       const agora = Date.now();
       st.locks[key] = { session: me, since: l && !prev ? l.since : agora, last: agora, display: file };
-      if (!prev) return {};
-      const s = st.sessions[prev.session] || {};
-      return { outra: { id: prev.session, when: prev.last || prev.since, task: s.task, last: s.last, cwd: s.cwd } };
+      if (!prev) return { extra };
+      const o = st.sessions[prev.session] || {};
+      return { extra, outra: { id: prev.session, when: prev.last || prev.since, task: o.task, last: o.last, cwd: o.cwd } };
     });
     if (r.reservado) {
       emit({
@@ -677,30 +981,37 @@ function hook(cmd, h) {
           permissionDecision: 'deny',
           permissionDecisionReason:
             `[coord] ${file} está reservado por outra sessão, que tem prioridade nele: ${r.reservado}. ` +
-            `Encontre-a com ListAgents e combine com SendMessage: peça que ela faça a mudança, libere ` +
-            `(coord.js liberar) ou ceda a reserva (coord.js ceder). Enquanto isso, siga com outra parte da tarefa.`,
+            `A dona foi avisada do pedido. Combine com ela via ListAgents/SendMessage (ela faz a mudança, libera ou cede), ` +
+            `ou espere a liberação: ${CMD} aguardar ${short(me)} ${file}. Enquanto isso, siga com outra parte da tarefa.` +
+            (r.extra.length ? `\n${r.extra.join('\n')}` : ''),
         },
       });
-    } else if (r.outra) {
-      const o = r.outra;
-      emit({
-        hookSpecificOutput: {
-          hookEventName: 'PreToolUse',
-          additionalContext:
-            `[coord] A sessão ${short(o.id)}${o.cwd ? ` (em ${o.cwd})` : ''} editou ${file} ${ago(o.when)}` +
-            `${o.task ? `, tarefa: "${o.task}"` : ''}; última atividade ${ago(o.last)}. A edição não foi bloqueada. ` +
-            `Se ainda não combinou com ela, encontre-a com ListAgents e mande um SendMessage dizendo o que vai mudar ` +
-            `neste arquivo, e releia o arquivo antes de editar de novo.`,
-        },
-      });
+      return;
     }
+    const ctx = [...r.extra];
+    if (r.outra) {
+      const o = r.outra;
+      ctx.push(
+        `[coord] A sessão ${short(o.id)}${o.cwd ? ` (em ${o.cwd})` : ''} editou ${file} ${ago(o.when)}` +
+          `${o.task ? `, tarefa: "${o.task}"` : ''}; última atividade ${ago(o.last)}. A edição não foi bloqueada. ` +
+          `Se ainda não combinou com ela, encontre-a com ListAgents e mande um SendMessage dizendo o que vai mudar ` +
+          `neste arquivo, e releia o arquivo antes de editar de novo.`
+      );
+    }
+    if (ctx.length) emit({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: ctx.join('\n') } });
   } else if (cmd === 'pre-bash') {
     // Comando do Bash/PowerShell que muda arquivo reservado por outra sessão: recusa. Cobre commit (o dono
     // da reserva commita o que é dele), escrita pelo shell (>, sed -i, rm, mv, cmdlets...) e git que
     // descarta mudanças (checkout/restore de caminhos, reset --hard, stash, clean).
     const comando = String((h.tool_input || {}).command || '');
     const { adds, commit, escritas, gitDescarta } = analisarComando(comando, h.cwd || process.cwd());
-    if (!commit && !escritas.length && !gitDescarta.length) return;
+    if (!commit && !escritas.length && !gitDescarta.length) {
+      // Nada a verificar; só entrega pedidos e avisos pendentes (sessão ocupada não recebe prompt).
+      if (!temEntrega(me)) return;
+      const extra = withState((st) => (touch(st, h), entregas(st, me)));
+      if (extra.length) emit({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: extra.join('\n') } });
+      return;
+    }
     const { execFileSync } = require('child_process');
     const git = (dir, ...a) => {
       try {
@@ -757,16 +1068,22 @@ function hook(cmd, h) {
     }
 
     const bloqueios = withState((st) => {
-      touch(st, h);
-      const ver = (lista) => {
+      const s = touch(st, h);
+      const ver = (lista, motivo) => {
         const out = [];
         for (const f of lista) {
           const c = claimConflict(st, norm(f), me);
-          if (c) out.push(c.key === norm(f) ? claimLine(st, c) : `${f}, ligado a ${claimLine(st, c)}`);
+          if (c) {
+            pedir(st, me, c, motivo, f);
+            out.push(c.key === norm(f) ? claimLine(st, c) : `${f}, ligado a ${claimLine(st, c)}`);
+          }
         }
         return [...new Set(out)];
       };
-      return { commit: ver(noCommit), escrita: ver(escritas), descarte: ver(descartados) };
+      const r = { commit: ver(noCommit, 'commit'), escrita: ver(escritas, 'escrita'), descarte: ver(descartados, 'descarte') };
+      if (!r.escrita.length) escritas.forEach((f) => anotarEditado(s, f));
+      r.extra = entregas(st, me);
+      return r;
     });
     const partes = [];
     if (bloqueios.commit.length) {
@@ -792,18 +1109,47 @@ function hook(cmd, h) {
           hookEventName: 'PreToolUse',
           permissionDecision: 'deny',
           permissionDecisionReason:
-            `[coord] ${partes.join('\n')}\nSe precisar desses caminhos, combine com a sessão dona via SendMessage ` +
-            `(ela faz a mudança, libera ou cede a reserva).`,
+            `[coord] ${partes.join('\n')}\nA sessão dona foi avisada do pedido. Se precisar desses caminhos, combine com ela ` +
+            `via SendMessage (ela faz a mudança, libera ou cede a reserva) ou espere: ${CMD} aguardar ${short(me)} <caminho>.` +
+            (bloqueios.extra.length ? `\n${bloqueios.extra.join('\n')}` : ''),
         },
       });
+    } else if (bloqueios.extra.length) {
+      emit({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: bloqueios.extra.join('\n') } });
     }
   } else if (cmd === 'stop') {
-    withState((st) => {
+    const info = withState((st) => {
       const s = touch(st, h);
       // Terminou o turno; se a última mensagem termina numa pergunta, a sessão espera uma resposta
       const last = String(h.last_assistant_message || '').trim();
       setTurn(s, last.endsWith('?') ? 'waiting' : 'done');
+      const reservas = Object.values(st.claims).filter((c) => c.session === me);
+      const planoFeito = s.plan ? progress(s.plan).done === s.plan.steps.length : false;
+      return { reservas, planoFeito, lembreteKey: s.lembreteKey, lembreteAt: s.lembreteAt || 0 };
     });
+    if (!info.reservas.length || process.env.COORD_LEMBRETE === '0') return;
+    // Lembrete: reservas com mudanças paradas sem commit, ou plano concluído ainda segurando reservas.
+    const velhos = pendenciasReservas(info.reservas);
+    if (!velhos.length && !info.planoFeito) return;
+    const chave = JSON.stringify([info.planoFeito, velhos.map((v) => v.f).sort()]);
+    if (chave === info.lembreteKey && Date.now() - info.lembreteAt < 60 * 60000) return; // já lembrou disso há pouco
+    const reservasTxt = info.reservas.map((c) => c.display + (c.dir ? '/' : '')).join(', ');
+    let txt = `[coord] Lembrete: `;
+    if (info.planoFeito) txt += `o plano desta sessão foi concluído e ela ainda reserva ${reservasTxt}. `;
+    if (velhos.length) {
+      txt +=
+        `há mudanças sem commit em caminhos reservados paradas há mais de ${Math.round(LEMBRETE_MS / 60000)} min: ` +
+        velhos.slice(0, 5).map((v) => `${v.f} (${v.min} min)`).join(', ') + (velhos.length > 5 ? `, e mais ${velhos.length - 5}` : '') + '. ';
+    }
+    txt += `Se a tarefa acabou, commite o que é seu e libere as reservas (${CMD} liberar ${short(me)}); outras sessões podem estar esperando.`;
+    withState((st) => {
+      const s = st.sessions[me];
+      if (!s) return;
+      s.lembreteKey = chave;
+      s.lembreteAt = Date.now();
+      avisar(st, me, txt);
+    });
+    emit({ systemMessage: txt });
   } else if (cmd === 'waiting') {
     // Notification (permissão ou pergunta) ou PreToolUse do AskUserQuestion. O aviso de ociosidade
     // (idle_prompt) chega depois do Stop e não muda nada
@@ -814,7 +1160,12 @@ function hook(cmd, h) {
     withState((st) => {
       const s = st.sessions[me];
       if (s && s.plan) st.history.push({ id: me, task: s.task, cwd: s.cwd, plan: s.plan, ended: Date.now() });
+      registrarHistorico(st, me, s, 'encerrada');
       delete st.sessions[me];
+      st.pedidos = st.pedidos.filter((p) => p.de !== me);
+      // Reservas desta sessão somem agora: quem esperava por elas fica sabendo.
+      for (const [f, c] of Object.entries(st.claims)) if (c.session === me) resolverPedidos(st, f, me, null);
+      delete st.avisos[me];
       delete st.expired[me];
       for (const [f, l] of Object.entries(st.locks)) if (l.session === me) delete st.locks[f];
       for (const [f, c] of Object.entries(st.claims)) if (c.session === me) delete st.claims[f];
@@ -831,7 +1182,7 @@ function serve(port) {
       const st = structuredClone(orig); // a previsão vai só na resposta, não no state.json
       const now = Date.now();
       for (const s of Object.values(st.sessions)) if (s.plan) s.progress = progress(s.plan, now);
-      for (const h of st.history) h.progress = progress(h.plan, now);
+      for (const h of st.history) if (h.plan) h.progress = progress(h.plan, now);
       return { now, ttlMs: TTL_MS, sessions: st.sessions, locks: st.locks, claims: st.claims, history: st.history };
     });
   // Aba Agentes: sessões do Agent View (`claude agents --json --all`), completadas com o arquivo de
@@ -975,4 +1326,4 @@ function serve(port) {
     .listen(port, '127.0.0.1', () => console.log(`Painel de sessões: http://127.0.0.1:${port}`));
 }
 
-module.exports = { analisarComando, caminho, palavras, claimConflict, claimCovering, progress, norm };
+module.exports = { analisarComando, caminho, palavras, claimConflict, claimCovering, progress, norm, tituloAba };
