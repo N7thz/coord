@@ -15,6 +15,7 @@ Plugin do [Claude Code](https://claude.com/claude-code) para quem roda **várias
 - **Lembrete no fim do turno.** Reservas com mudanças sem commit paradas há 20 min, ou plano concluído com reservas abertas: o coord lembra de commitar e liberar (uma vez, sem repetir a cada turno).
 - **Histórico.** `coord.js historico` mostra as sessões encerradas nos últimos 7 dias, os arquivos que mudaram e o tempo real comparado ao estimado. O `plano` avisa quando as estimativas costumam errar.
 - **Plano e progresso.** `coord.js plano` registra as etapas e uma estimativa em minutos; `coord.js passo` marca cada etapa. A previsão de término mistura a estimativa com o ritmo real. Dentro do [Termo](https://github.com/N7thz/termo), o nome e a nota da aba acompanham o plano.
+- **Modo gerente.** Uma sessão que só distribui tarefas para as outras (`coord.js gerente <id>`, ou `COORD_GERENTE=1` ao abrir a aba): os pedidos dela não viram "tarefa", as outras a veem como "gerente, não edita arquivos", e ela não recebe as regras de reserva e plano nem o lembrete de commit. Continua vendo o status e as reservas das outras.
 - **Painel ao vivo.** `coord.js painel` abre http://127.0.0.1:4747 com as sessões, quem está trabalhando ou esperando você, as reservas, o progresso e os agentes.
 - **Sessões paralelas.** `nova-sessao.js` abre outra sessão do Claude Code já com a tarefa. Ela abre no [Termo](https://github.com/N7thz/termo), no Windows Terminal, numa janela de console, no tmux, no Terminal.app ou no terminal do Linux, o que houver. Ao terminar, a sessão filha avisa a de origem e fecha a própria janela.
 
@@ -47,6 +48,7 @@ Normalmente você não digita nada: o Claude segue as regras que o coord injeta 
 | `C passo <id> [n]` | conclui a próxima etapa (ou a n) |
 | `C progresso [id]` | etapas e previsão de término |
 | `C tarefa <id> "..."` | define a descrição da tarefa que as outras sessões veem |
+| `C gerente <id> [off]` | marca (ou desmarca) a sessão como gerente |
 | `C historico [dias]` | sessões encerradas, arquivos e tempo real × estimado |
 | `C painel [porta]` | abre o painel no navegador |
 | `C help` | resumo dos comandos |
@@ -61,6 +63,7 @@ Normalmente você não digita nada: o Claude segue as regras que o coord injeta 
 | `COORD_EDIT_MIN` | `15` | por quanto tempo um arquivo editado aparece como "editando" para as outras sessões |
 | `COORD_REGRAS` | `1` | `0` não injeta as regras (plano, reservas, sessões paralelas) no início da sessão |
 | `COORD_LEMBRETE_MIN` | `20` | minutos de mudança parada sem commit até o lembrete; `COORD_LEMBRETE=0` desliga |
+| `COORD_GERENTE` | — | `1` abre a sessão em modo gerente |
 | `COORD_TERMO` | `1` | `0` não mexe no nome e na nota da aba do Termo |
 | `TERMO_EXE` | — | caminho do Termo, se ele não for achado sozinho |
 

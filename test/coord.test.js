@@ -332,3 +332,26 @@ test('nome da aba do Termo cabe em 40 caracteres e mostra o progresso', () => {
   plan.steps[1].done = Date.now();
   assert.match(tituloAba({ plan: { ...plan, titulo: 'curto' } }), /^curto ✓$/);
 });
+
+test('modo gerente: prompt não vira tarefa, sem regras nem lembrete, as outras a veem como gerente', () => {
+  const { run, hook, dir, env } = ambiente();
+  hook('session-start', { session_id: B, cwd: dir });
+  hook('prompt', { session_id: A, prompt: 'pedido comprido que viraria a tarefa desta sessão' });
+  assert.match(run(['gerente', 'aaaaaaaa']), /gerente/);
+  hook('prompt', { session_id: A, prompt: 'distribua a refatoração do backend para outra aba' });
+  const status = run(['status']);
+  assert.match(status, /papel: gerente/);
+  assert.doesNotMatch(status, /pedido comprido|refatoração/);
+  assert.match(hook('session-start', { session_id: A, cwd: dir }).hookSpecificOutput.additionalContext, /modo gerente/);
+  const ctxB = hook('session-start', { session_id: B, cwd: dir }).hookSpecificOutput.additionalContext;
+  assert.match(ctxB, /aaaaaaaa \(gerente, não edita arquivos/);
+  assert.match(ctxB, /Regras do coord/);
+  run(['gerente', 'aaaaaaaa', 'off']);
+  assert.doesNotMatch(run(['status']), /papel: gerente/);
+  // Variável de ambiente e o jeito antigo (tarefa "GERENTE ...") também marcam.
+  const C = 'cccccccc-3333-3333-3333-333333333333';
+  const r = spawnSync(process.execPath, [SCRIPT, 'session-start'], { env: { ...env, COORD_GERENTE: '1' }, input: JSON.stringify({ session_id: C, cwd: dir }), encoding: 'utf8' });
+  assert.doesNotMatch(JSON.parse(r.stdout).hookSpecificOutput.additionalContext, /Regras do coord/);
+  run(['tarefa', 'bbbbbbbb', 'GERENTE (aba Sessões)']);
+  assert.match(run(['status']), /bbbbbbbb.*\n  papel: gerente/);
+});

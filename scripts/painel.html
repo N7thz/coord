@@ -265,7 +265,7 @@ function render(d) {
     return `<section class="card ${cls}">
       <div class="top"><span class="id">${esc(id.slice(0, 8))}</span>
         <span class="state">${label} · atividade ${ago(idle)}</span></div>
-      <div class="task ${s.task ? '' : 'none'}">${s.task ? esc(s.task) : 'sem tarefa registrada'}</div>
+      <div class="task ${s.task || s.gerente ? '' : 'none'}">${s.gerente || /^GERENTE\b/.test(s.task || '') ? 'Gerente (não edita arquivos)' : s.task ? esc(s.task) : 'sem tarefa registrada'}</div>
       <div class="meta">${esc(s.cwd || '')}</div>
       ${planHtml(s.plan, s.progress, d.now)}
       <div class="bar" title="Registros somem em ${Math.ceil(left / 60000)} min sem atividade"><i style="width:${(left / d.ttlMs) * 100}%"></i></div>

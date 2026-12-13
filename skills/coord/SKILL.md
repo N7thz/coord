@@ -27,6 +27,10 @@ description: Comandos do coord (plano com progresso, reserva de arquivos entre s
 - Reservas somem com a sessão: ao encerrar, após 30 min parada, ou 4 h se ela estiver esperando resposta do usuário. Se expirarem, o coord avisa na próxima mensagem: confira o que mudou e reserve de novo.
 - Arquivo sem reserva é livre; só combine se o `[coord]` mostrar outra sessão editando. Ver: `C reservas`, `C status`.
 
+## Modo gerente
+
+Sessão que só distribui tarefas e não edita arquivos: `C gerente <id>` (ou `COORD_GERENTE=1` ao abrir; `C gerente <id> off` desfaz). Ela não reserva nem registra plano; vê as outras com `C status`, `C reservas`, `C pedidos`. Uma sessão listada como "gerente" não está fazendo o trabalho que distribuiu.
+
 ## Painel
 
 `C painel` sobe (se preciso) e abre http://127.0.0.1:4747: sessões, turno (trabalhando/esperando), reservas, arquivos em edição, progresso e agentes.

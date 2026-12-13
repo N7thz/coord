@@ -25,10 +25,13 @@
 // Progresso:        node coord.js plano <id> [--min N] [--titulo "..."] "etapa 1" "etapa 2" ...
 //                   node coord.js passo <id> [n]         (conclui a etapa n, ou a próxima pendente)
 //                   node coord.js progresso [id]         (etapas e previsão de término)
+// Gerente:          node coord.js gerente <id> [off]     (sessão que só gerencia as outras: o prompt não vira tarefa,
+//                   não recebe regras de reserva/plano nem lembrete; as outras a veem como gerente.
+//                   Também: COORD_GERENTE=1 ao abrir a sessão, ou tarefa começando com "GERENTE")
 // Ambiente:         COORD_DIR (estado, padrão ~/.claude/coord), COORD_TTL_MIN (30), COORD_TTL_WAIT_MIN (240),
 //                   COORD_EDIT_MIN (15), COORD_REGRAS=0 (não injeta as regras no início da sessão),
 //                   COORD_LEMBRETE_MIN (20; COORD_LEMBRETE=0 desliga o lembrete de commitar/liberar no fim do turno),
-//                   COORD_TERMO=0 (não atualiza nome e nota da aba do Termo com o plano)
+//                   COORD_TERMO=0 (não atualiza nome e nota da aba do Termo com o plano), COORD_GERENTE=1 (modo gerente)
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
@@ -365,8 +368,12 @@ function touch(st, h) {
   const s = (st.sessions[h.session_id] ||= { started: Date.now(), task: '' });
   s.last = Date.now();
   if (h.cwd) s.cwd = h.cwd;
+  if (process.env.COORD_GERENTE === '1') s.gerente = true;
   return s;
 }
+
+// Gerente: só distribui tarefas, não edita arquivos. "GERENTE ..." na tarefa manual é o jeito antigo de marcar.
+const ehGerente = (s) => !!(s && (s.gerente || /^GERENTE\b/.test(s.task || '')));
 
 // Arquivos que a sessão mudou, para o histórico.
 function anotarEditado(s, file) {
@@ -425,6 +432,10 @@ function others(st, me, { soComArquivos = false } = {}) {
       .map((c) => c.display + (c.dir ? '/' : ''));
     if (soComArquivos && !files.length && !reservas.length) continue;
     chave.push([id, s.plan?.titulo || s.task || '', reservas.sort(), files.sort()]);
+    if (ehGerente(s)) {
+      lines.push(`- sessão ${short(id)} (gerente, não edita arquivos; ativa ${ago(s.last)})`);
+      continue;
+    }
     lines.push(
       `- sessão ${short(id)} (ativa ${ago(s.last)}${s.cwd ? `, em ${s.cwd}` : ''})` +
         (s.plan?.titulo || s.task ? ` — tarefa: "${s.plan?.titulo || s.task}"` : '') +
@@ -617,7 +628,7 @@ if (cmd === 'status') {
     if (!ids.length) return console.log('Nenhuma sessão ativa.');
     for (const id of ids) {
       const s = st.sessions[id];
-      console.log(`sessão ${short(id)}  ativa ${ago(s.last)}  ${s.cwd || ''}${s.task ? `\n  tarefa: ${s.task}` : ''}`);
+      console.log(`sessão ${short(id)}  ativa ${ago(s.last)}  ${s.cwd || ''}${ehGerente(s) ? '\n  papel: gerente (não edita arquivos)' : s.task ? `\n  tarefa: ${s.task}` : ''}`);
       if (s.plan) console.log(`  progresso: ${fmtProgress(s.plan)}`);
       for (const c of Object.values(st.claims).filter((c) => c.session === id)) {
         console.log(`  reservou ${c.display}${c.dir ? '/' : ''}  (desde ${ago(c.since)})`);
@@ -721,6 +732,24 @@ if (cmd === 'status') {
       if (!id || !txt.length) return 'Uso: tarefa <id> "<descrição curta da tarefa>"';
       Object.assign(st.sessions[id], { task: txt.join(' ').slice(0, 100), taskManual: true, last: Date.now() });
       return `Tarefa da sessão ${short(id)}: ${st.sessions[id].task}`;
+    })
+  );
+} else if (cmd === 'gerente') {
+  const [idArg, off] = process.argv.slice(3);
+  console.log(
+    withState((st) => {
+      const id = findSession(st, idArg);
+      if (!id) return 'Uso: gerente <id> [off]';
+      const s = st.sessions[id];
+      s.last = Date.now();
+      if (off === 'off') {
+        delete s.gerente;
+        if (/^GERENTE\b/.test(s.task || '')) Object.assign(s, { task: '', taskManual: false });
+        return `Sessão ${short(id)} não é mais gerente.`;
+      }
+      s.gerente = true;
+      if (!s.taskManual) s.task = ''; // o pedido gravado como tarefa não é trabalho dela
+      return `Sessão ${short(id)} marcada como gerente.`;
     })
   );
 } else if (cmd === 'reservar' || cmd === 'liberar' || cmd === 'ceder' || cmd === 'reservas') {
@@ -916,8 +945,11 @@ function hook(cmd, h) {
       const o = others(st, me);
       s.ctxKey = others(st, me, { soComArquivos: true }).chave; // o prompt seguinte só repete se mudar
       const aviso = avisoExpiradas(st, me);
-      let ctx =
-        `[coord] Esta sessão é ${short(me)}. Comando do coord: ${CMD} (abaixo, "coord.js"). No levantamento inicial ` +
+      let ctx = ehGerente(s)
+        ? `[coord] Esta sessão é ${short(me)}, em modo gerente: só gerencia as outras sessões, sem reservar arquivos nem ` +
+          `registrar plano. Ver estado e reservas das outras: ${CMD} status (ou reservas, pedidos). Sair do modo: ` +
+          `${CMD} gerente ${short(me)} off`
+        : `[coord] Esta sessão é ${short(me)}. Comando do coord: ${CMD} (abaixo, "coord.js"). No levantamento inicial ` +
         `de cada tarefa, reserve os arquivos e pastas que ela vai mexer: ${CMD} reservar ${short(me)} <caminho> ... ` +
         `Quem reservou primeiro tem prioridade: outra sessão não edita nem commita o que está reservado (o hook recusa) ` +
         `até a dona liberar ou ceder. Arquivo sem reserva não é bloqueado: antes de editar um que outra sessão está ` +
@@ -937,7 +969,7 @@ function hook(cmd, h) {
       const p = String(h.prompt || '').replace(/\s+/g, ' ').trim();
       // Avisos automáticos (<task-notification>, <cross-session-message>...) não são a tarefa da sessão.
       // Respostas curtas ("sim", "ok, pode") não viram a tarefa; `coord.js tarefa` define à mão.
-      if (p && !p.startsWith('/') && !p.startsWith('<') && !s.taskManual && (!s.task || p.length >= 25)) s.task = p.slice(0, 100);
+      if (p && !ehGerente(s) && !p.startsWith('/') && !p.startsWith('<') && !s.taskManual && (!s.task || p.length >= 25)) s.task = p.slice(0, 100);
       const out = [];
       const aviso = avisoExpiradas(st, me);
       if (aviso) out.push(aviso);
@@ -1136,6 +1168,7 @@ function hook(cmd, h) {
       setTurn(s, last.endsWith('?') ? 'waiting' : 'done');
       const reservas = Object.values(st.claims).filter((c) => c.session === me);
       const planoFeito = s.plan ? progress(s.plan).done === s.plan.steps.length : false;
+      if (ehGerente(s)) return { reservas: [] };
       return { reservas, planoFeito, lembreteKey: s.lembreteKey, lembreteAt: s.lembreteAt || 0 };
     });
     if (!info.reservas.length || process.env.COORD_LEMBRETE === '0') return;
